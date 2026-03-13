@@ -235,6 +235,7 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
         def convert_pil_list_to_tensor(images):
             bg_c = [1.0, 1.0, 1.0]
             images_tensor = []
+            target_device = self._execution_device
             for batch_imgs in images:
                 view_imgs = []
                 for pil_img in batch_imgs:
@@ -242,7 +243,13 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
                     if img.shape[2] > 3:
                         alpha = img[:, :, 3:]
                         img = img[:, :, :3] * alpha + bg_c * (1 - alpha)
-                    img = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).contiguous().half().to("cuda")
+                    img = (
+                        torch.from_numpy(img)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .contiguous()
+                        .to(device=target_device, dtype=self.unet.dtype)
+                    )
                     view_imgs.append(img)
                 view_imgs = torch.cat(view_imgs, dim=0)
                 images_tensor.append(view_imgs.unsqueeze(0))
@@ -713,7 +720,8 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
                         step_idx = i // getattr(self.scheduler, "order", 1)
                         callback(step_idx, t, latents)
 
-                torch.cuda.empty_cache()                        
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         if not output_type == "latent":
             image = self.vae.decode(latents / self.vae.config.scaling_factor, return_dict=False, generator=generator)[0]

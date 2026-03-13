@@ -597,13 +597,33 @@ class Basic2p5DTransformerBlock(torch.nn.Module):
                 attention_mask=None,
                 **cross_attention_kwargs,
             )  # b (n l) c
-            attn_output = rearrange(attn_output, "b n_pbr (n l) c -> (b n_pbr n) l c", n=num_in_batch, n_pbr=N_pbr)
+            effective_n_pbr = N_pbr
+            if attn_output.ndim == 3:
+                effective_n_pbr = 1
+                attn_output = rearrange(attn_output, "b (n l) c -> (b n) l c", n=num_in_batch)
+            else:
+                effective_n_pbr = attn_output.shape[1]
+                attn_output = rearrange(
+                    attn_output, "b n_pbr (n l) c -> (b n_pbr n) l c", n=num_in_batch, n_pbr=effective_n_pbr
+                )
 
             ref_scale_timing = ref_scale
             if isinstance(ref_scale, torch.Tensor):
-                ref_scale_timing = ref_scale.unsqueeze(1).repeat(1, num_in_batch * N_pbr).view(-1)
+                ref_scale_timing = ref_scale.unsqueeze(1).repeat(1, num_in_batch * effective_n_pbr).view(-1)
                 for _ in range(attn_output.ndim - 1):
                     ref_scale_timing = ref_scale_timing.unsqueeze(-1)
+
+            if attn_output.shape[0] != hidden_states.shape[0]:
+                if hidden_states.shape[0] % attn_output.shape[0] != 0:
+                    raise RuntimeError(
+                        f"Reference attention shape mismatch: attn_output={attn_output.shape}, "
+                        f"hidden_states={hidden_states.shape}"
+                    )
+                repeat_factor = hidden_states.shape[0] // attn_output.shape[0]
+                attn_output = attn_output.repeat_interleave(repeat_factor, dim=0)
+                if isinstance(ref_scale_timing, torch.Tensor):
+                    ref_scale_timing = ref_scale_timing.repeat_interleave(repeat_factor, dim=0)
+
             hidden_states = ref_scale_timing * attn_output + hidden_states
             if hidden_states.ndim == 4:
                 hidden_states = hidden_states.squeeze(1)
@@ -779,7 +799,8 @@ class UNet2p5DConditionModel(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.unet = unet
-        self.unet.enable_model_cpu_offload()
+        if torch.cuda.is_available():
+            self.unet.enable_model_cpu_offload()
         self.train_sched = train_sched
         self.val_sched = val_sched
 
@@ -792,6 +813,11 @@ class UNet2p5DConditionModel(torch.nn.Module):
         self.use_dual_stream = True
         self.pbr_setting = ["albedo", "mr"]
         self.pbr_token_channels = 77
+
+        if not torch.cuda.is_available():
+            # Multiview attention creates an O((N*L)^2) buffer that is impractical on CPU/MPS fallback.
+            self.use_ma = False
+            print("UNet2p5DConditionModel: disabling multiview attention on non-CUDA backend to avoid OOM.")
 
         if self.use_dual_stream and self.use_ra:
             self.unet_dual = copy.deepcopy(unet)
@@ -828,7 +854,8 @@ class UNet2p5DConditionModel(torch.nn.Module):
         )
         unet_ckpt = torch.load(unet_ckpt_path, map_location="cpu", weights_only=True)
         unet_2p5d.load_state_dict(unet_ckpt, strict=True)
-        unet_2p5d.enable_model_cpu_offload()
+        if torch.cuda.is_available():
+            unet_2p5d.enable_model_cpu_offload()
         unet_2p5d = unet_2p5d.to(torch_dtype)
         return unet_2p5d
 

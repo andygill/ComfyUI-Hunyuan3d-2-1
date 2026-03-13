@@ -473,6 +473,41 @@ class AttnCore:
     """
 
     @staticmethod
+    def scaled_dot_product_attention_chunked(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Memory-safe SDPA fallback for non-CUDA backends.
+        Computes attention in query chunks to avoid allocating a full [B,H,Q,K] buffer.
+        """
+        b, h, q_len, d = query.shape
+        k_len = key.shape[2]
+
+        # Target about 64 MiB for the score chunk tensor (float32).
+        target_elements = (64 * 1024 * 1024) // 4
+        denom = max(b * h * k_len, 1)
+        q_chunk = max(1, min(q_len, target_elements // denom))
+
+        scale = d ** -0.5
+        outputs = []
+        for start in range(0, q_len, q_chunk):
+            end = min(start + q_chunk, q_len)
+            q = query[:, :, start:end, :]
+            scores = torch.matmul(q, key.transpose(-1, -2)) * scale
+
+            if attn_mask is not None:
+                scores = scores + attn_mask[:, :, start:end, :]
+
+            probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
+            out = torch.matmul(probs, value)
+            outputs.append(out)
+
+        return torch.cat(outputs, dim=2)
+
+    @staticmethod
     def process_attention_base(
         attn: Attention,
         hidden_states: torch.Tensor,
@@ -542,9 +577,14 @@ class AttnCore:
             query, key = apply_rope_fn(query, key, head_dim, **kwargs)
 
         # Compute attention
-        hidden_states = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
-        )
+        if query.device.type == "cuda":
+            hidden_states = F.scaled_dot_product_attention(
+                query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
+            )
+        else:
+            hidden_states = AttnCore.scaled_dot_product_attention_chunked(
+                query, key, value, attn_mask=attention_mask
+            )
 
         return hidden_states, residual, input_ndim, shape_info, batch_size, attn.heads, head_dim
 
@@ -747,7 +787,7 @@ class SelfAttnProcessor2_0(BaseAttnProcessor):
         # Process each PBR setting
         results = []
         for token, pbr_hs in zip(self.pbr_setting, pbr_hidden_states):
-            processed_hs = rearrange(pbr_hs, "b n_pbrs n l c -> (b n_pbrs n) l c").to("cuda:0")
+            processed_hs = rearrange(pbr_hs, "b n_pbrs n l c -> (b n_pbrs n) l c").to(hidden_states.device)
             result = self.process_single(attn, processed_hs, None, attention_mask, temb, token, False)
             results.append(result)
 

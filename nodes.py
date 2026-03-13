@@ -49,6 +49,28 @@ script_directory = os.path.dirname(os.path.abspath(__file__))
 comfy_path = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 diffusions_dir = os.path.join(comfy_path, "models", "diffusers")
 
+
+def safe_cuda_empty_cache():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def resolve_hy3d_vae_state_dict(ckpt, model_path):
+    if isinstance(ckpt, dict):
+        if isinstance(ckpt.get("vae"), dict):
+            return ckpt["vae"]
+        if isinstance(ckpt.get("state_dict"), dict):
+            state_dict = ckpt["state_dict"]
+            if any(k.startswith("encoder.input_proj.") for k in state_dict.keys()):
+                return state_dict
+        if any(k.startswith("encoder.input_proj.") for k in ckpt.keys()):
+            return ckpt
+
+    raise RuntimeError(
+        f"Selected VAE checkpoint does not contain ShapeVAE weights: {os.path.basename(model_path)}. "
+        "Expected a `vae` key or flat VAE keys like `encoder.input_proj.*`."
+    )
+
 def parse_string_to_int_list(number_string):
   """
   Parses a string containing comma-separated numbers into a list of integers.
@@ -157,6 +179,15 @@ def get_filename_without_extension_os_path(full_file_path):
 def _convert_texture_format(tex: Union[np.ndarray, torch.Tensor, Image.Image], 
                           texture_size: Tuple[int, int], device: str, force_set: bool = False) -> torch.Tensor:
     """Unified texture format conversion logic."""
+    # Never crash on non-CUDA installs if a caller passes "cuda" explicitly.
+    if isinstance(device, str):
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            device = "cpu"
+        if device.startswith("mps") and not torch.backends.mps.is_available():
+            device = "cpu"
+
+    target_device = torch.device(device)
+
     if not force_set:
         if isinstance(tex, np.ndarray):
             tex = Image.fromarray((tex * 255).astype(np.uint8))
@@ -196,15 +227,15 @@ def _convert_texture_format(tex: Union[np.ndarray, torch.Tensor, Image.Image],
         
         tex = tex.resize(texture_size).convert("RGB")
         tex = np.array(tex) / 255.0
-        return torch.from_numpy(tex).to(device).float()
+        return torch.from_numpy(tex).to(target_device).float()
     else:
         if isinstance(tex, np.ndarray):
             tex = torch.from_numpy(tex)
-        return tex.to(device).float()
+        return tex.to(target_device).float()
 
 def convert_ndarray_to_pil(texture):
     texture_size = len(texture)
-    tex = _convert_texture_format(texture,(texture_size, texture_size),"cuda")
+    tex = _convert_texture_format(texture, (texture_size, texture_size), "cpu")
     tex = tex.cpu().numpy()
     processed_texture = (tex * 255).astype(np.uint8)
     pil_texture = Image.fromarray(processed_texture)    
@@ -273,6 +304,7 @@ class Hy3DMeshGenerator:
     def loadmodel(self, model, image, steps, guidance_scale, seed, attention_mode):
         device = mm.get_torch_device()
         offload_device=mm.unet_offload_device()
+        dtype = mm.unet_dtype(device=device)
         
         seed = seed % (2**32)
 
@@ -285,6 +317,8 @@ class Hy3DMeshGenerator:
         pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(
             config_path=os.path.join(script_directory, 'configs', 'dit_config_2_1.yaml'),
             ckpt_path=model_path,
+            device=str(device),
+            dtype=dtype,
             offload_device=offload_device,
             attention_mode=attention_mode)
         
@@ -308,7 +342,7 @@ class Hy3DMeshGenerator:
         #del vae
         
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        safe_cuda_empty_cache()
         gc.collect()            
         
         return (latents,)
@@ -389,7 +423,7 @@ class Hy3DMeshGenerator:
         # #del vae
         
         # mm.soft_empty_cache()
-        # torch.cuda.empty_cache()
+        # safe_cuda_empty_cache()
         # gc.collect()            
         
         # return (latents,)        
@@ -404,7 +438,7 @@ class Hy3DMultiViewsGenerator:
                 "view_size": ("INT", {"default": 512, "min": 512, "max":1024, "step":256}),
                 "image": ("IMAGE", {"tooltip": "Image to generate mesh from"}),
                 "steps": ("INT", {"default": 10, "min": 1, "max": 100, "step": 1, "tooltip": "Number of steps"}),
-                "guidance_scale": ("FLOAT", {"default": 3.0, "min": 1, "max": 10, "step": 0.1, "tooltip": "Guidance scale"}),
+                "guidance_scale": ("FLOAT", {"default": 1.4, "min": 1, "max": 10, "step": 0.1, "tooltip": "Guidance scale"}),
                 "texture_size": ("INT", {"default":1024,"min":512,"max":4096,"step":512}),
                 "unwrap_mesh": ("BOOLEAN", {"default":True}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
@@ -532,7 +566,7 @@ class Hy3DInPaint:
         del pipeline
         
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        safe_cuda_empty_cache()
         gc.collect()        
         
         return (texture_tensor, texture_mr_tensor, trimesh, output_glb_path)         
@@ -587,11 +621,12 @@ class Hy3D21VAELoader:
 
     def loadmodel(self, model_name, vae_config=None):
         device = mm.get_torch_device()
-        offload_device=mm.unet_offload_device()
+        dtype = mm.unet_dtype(device=device)
 
         model_path = folder_paths.get_full_path("vae", model_name)
 
-        vae_sd = load_torch_file(model_path)
+        vae_ckpt = load_torch_file(model_path)
+        vae_sd = resolve_hy3d_vae_state_dict(vae_ckpt, model_path)
         
         if(vae_config==None):
             vae_config = {
@@ -616,7 +651,8 @@ class Hy3D21VAELoader:
 
         vae = ShapeVAE(**vae_config)
         vae.load_state_dict(vae_sd)
-        vae.eval().to(torch.float16)
+        vae.eval().to(dtype)
+        vae.to(device)
         
         return (vae,)   
         
@@ -702,23 +738,45 @@ class Hy3D21VAEDecode:
         offload_device = mm.unet_offload_device()
 
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        safe_cuda_empty_cache()
 
         vae.to(device)
         
         vae.enable_flashvdm_decoder(enabled=enable_flash_vdm, mc_algo=mc_algo)
         
         latents = vae.decode(latents)
-        outputs = vae.latents2mesh(
-            latents,
-            output_type='trimesh',
-            bounds=box_v,
-            mc_level=mc_level,
-            num_chunks=num_chunks,
-            octree_resolution=octree_resolution,
-            mc_algo=mc_algo,
-            enable_pbar=True
-        )[0]
+        try:
+            outputs = vae.latents2mesh(
+                latents,
+                output_type='trimesh',
+                bounds=box_v,
+                mc_level=mc_level,
+                num_chunks=num_chunks,
+                octree_resolution=octree_resolution,
+                mc_algo=mc_algo,
+                enable_pbar=True
+            )[0]
+        except Exception:
+            if not enable_flash_vdm:
+                raise
+            print("FlashVDM decode failed; retrying with non-Flash volume decoder...")
+            vae.enable_flashvdm_decoder(enabled=False, mc_algo=mc_algo)
+            outputs = vae.latents2mesh(
+                latents,
+                output_type='trimesh',
+                bounds=box_v,
+                mc_level=mc_level,
+                num_chunks=num_chunks,
+                octree_resolution=octree_resolution,
+                mc_algo=mc_algo,
+                enable_pbar=True
+            )[0]
+
+        if outputs is None:
+            raise RuntimeError(
+                f"Mesh extraction failed (mc_algo='{mc_algo}'). "
+                "Try mc_algo='mc' or install diso to use dmc."
+            )
         
         if force_offload==True:
             vae.to(offload_device)
@@ -731,7 +789,7 @@ class Hy3D21VAEDecode:
         del vae
         
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        safe_cuda_empty_cache()
         gc.collect()
         
         return (mesh_output, )        
@@ -1243,7 +1301,8 @@ class Hy3D21MeshGenerationBatch:
                 attention_mode=attention_mode)    
 
             vae_model_path = folder_paths.get_full_path("vae", vae_model_name)
-            vae_sd = load_torch_file(vae_model_path)
+            vae_ckpt = load_torch_file(vae_model_path)
+            vae_sd = resolve_hy3d_vae_state_dict(vae_ckpt, vae_model_path)
 
             vae_config = {
                 'num_latents': 4096,
@@ -1267,7 +1326,7 @@ class Hy3D21MeshGenerationBatch:
 
             vae = ShapeVAE(**vae_config)
             vae.load_state_dict(vae_sd)
-            vae.eval().to(torch.float16)
+            vae.eval().to(mm.unet_dtype(device=device))
             vae.to(device)
             
             vae.enable_flashvdm_decoder(enabled=enable_flash_vdm, mc_algo=mc_algo)
@@ -1302,16 +1361,38 @@ class Hy3D21MeshGenerationBatch:
                         )
                     
                     latents = vae.decode(latents)
-                    outputs = vae.latents2mesh(
-                        latents,
-                        output_type='trimesh',
-                        bounds=box_v,
-                        mc_level=mc_level,
-                        num_chunks=num_chunks,
-                        octree_resolution=octree_resolution,
-                        mc_algo=mc_algo,
-                        enable_pbar=True
-                    )[0]
+                    try:
+                        outputs = vae.latents2mesh(
+                            latents,
+                            output_type='trimesh',
+                            bounds=box_v,
+                            mc_level=mc_level,
+                            num_chunks=num_chunks,
+                            octree_resolution=octree_resolution,
+                            mc_algo=mc_algo,
+                            enable_pbar=True
+                        )[0]
+                    except Exception:
+                        if not enable_flash_vdm:
+                            raise
+                        print(f"FlashVDM decode failed for {file}; retrying with non-Flash volume decoder...")
+                        vae.enable_flashvdm_decoder(enabled=False, mc_algo=mc_algo)
+                        outputs = vae.latents2mesh(
+                            latents,
+                            output_type='trimesh',
+                            bounds=box_v,
+                            mc_level=mc_level,
+                            num_chunks=num_chunks,
+                            octree_resolution=octree_resolution,
+                            mc_algo=mc_algo,
+                            enable_pbar=True
+                        )[0]
+
+                    if outputs is None:
+                        raise RuntimeError(
+                            f"Mesh extraction failed for {file} (mc_algo='{mc_algo}'). "
+                            "Try mc_algo='mc' or install diso to use dmc."
+                        )
                     
                     if force_offload==True:
                         vae.to(offload_device)
@@ -1350,7 +1431,7 @@ class Hy3D21MeshGenerationBatch:
                     mesh_output.export(output_glb_path, file_type=file_format)              
                                     
                     mm.soft_empty_cache()
-                    torch.cuda.empty_cache()
+                    safe_cuda_empty_cache()
                     gc.collect()     
                 else:
                     print(f'Skipping file {file}')
@@ -1361,7 +1442,7 @@ class Hy3D21MeshGenerationBatch:
             del vae
             
             mm.soft_empty_cache()
-            torch.cuda.empty_cache()
+            safe_cuda_empty_cache()
             gc.collect() 
             
         return (input_folder, output_folder, processed_input_images, processed_output_meshes, ) 
@@ -1375,7 +1456,7 @@ class Hy3D21GenerateMultiViewsBatch:
                 "camera_config": ("HY3D21CAMERA",),
                 "view_size": ("INT", {"default": 512, "min": 512, "max":1024, "step":256}),
                 "steps": ("INT", {"default": 10, "min": 1, "max": 100, "step": 1, "tooltip": "Number of steps"}),
-                "guidance_scale": ("FLOAT", {"default": 3.0, "min": 1, "max": 10, "step": 0.1, "tooltip": "Guidance scale"}),
+                "guidance_scale": ("FLOAT", {"default": 1.4, "min": 1, "max": 10, "step": 0.1, "tooltip": "Guidance scale"}),
                 "texture_size": ("INT", {"default":1024,"min":512,"max":4096,"step":512}),
                 "unwrap_mesh": ("BOOLEAN", {"default":True}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0x7fffffff}),
@@ -1573,7 +1654,7 @@ class Hy3D21GenerateMultiViewsBatch:
                             del paint_pipeline
                             
                             mm.soft_empty_cache()
-                            torch.cuda.empty_cache()
+                            safe_cuda_empty_cache()
                             gc.collect() 
                         else:
                             print(f'Skipping {file}') 
@@ -1588,7 +1669,7 @@ class Hy3D21GenerateMultiViewsBatch:
             print('Nothing to process')       
         
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        safe_cuda_empty_cache()
         gc.collect() 
             
         return (processed_meshes, )    
@@ -1697,7 +1778,7 @@ class Hy3D21MultiViewsGeneratorWithMetaData:
                 "view_size": ("INT", {"default": 512, "min": 512, "max":1024, "step":256}),
                 "image": ("IMAGE", {"tooltip": "Image to generate mesh from"}),
                 "steps": ("INT", {"default": 10, "min": 1, "max": 100, "step": 1, "tooltip": "Number of steps"}),
-                "guidance_scale": ("FLOAT", {"default": 3.0, "min": 1, "max": 10, "step": 0.1, "tooltip": "Guidance scale"}),
+                "guidance_scale": ("FLOAT", {"default": 1.4, "min": 1, "max": 10, "step": 0.1, "tooltip": "Guidance scale"}),
                 "texture_size": ("INT", {"default":1024,"min":512,"max":4096,"step":512}),
                 "unwrap_mesh": ("BOOLEAN", {"default":True}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
@@ -1833,7 +1914,7 @@ class Hy3DBakeMultiViewsWithMetaData:
         del pipeline
         
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        safe_cuda_empty_cache()
         gc.collect() 
         
         return (texture_tensor, texture_mr_tensor, trimesh, output_glb_path)  

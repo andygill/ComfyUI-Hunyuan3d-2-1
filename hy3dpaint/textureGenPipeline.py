@@ -48,7 +48,9 @@ def quick_convert_with_obj2gltf(obj_path: str, glb_path: str) -> bool:
 
 class Hunyuan3DPaintConfig:
     def __init__(self, resolution, camera_azims, camera_elevs, view_weights, ortho_scale, texture_size):
-        self.device = "cuda"
+        self.device = str(mm.get_torch_device())
+        # Keep diffusion on the active torch device, but force renderer to CPU on non-CUDA setups.
+        self.render_device = "cuda" if torch.cuda.is_available() else "cpu"
 
         cfg_path = os.path.join(
             os.path.dirname(__file__), "cfgs", "hunyuan-paint-pbr.yaml"
@@ -94,18 +96,31 @@ class Hunyuan3DPaintPipeline:
         self.config = config if config is not None else Hunyuan3DPaintConfig()
         self.model = None
         self.stats_logs = {}
-        self.render = MeshRender(
-            default_resolution=self.config.render_size,
-            texture_size=self.config.texture_size,
-            bake_mode=self.config.bake_mode,
-            raster_mode=self.config.raster_mode,
-            ortho_scale=self.config.ortho_scale
-        )
+        try:
+            self.render = MeshRender(
+                default_resolution=self.config.render_size,
+                texture_size=self.config.texture_size,
+                bake_mode=self.config.bake_mode,
+                raster_mode=self.config.raster_mode,
+                device=self.config.render_device,
+                ortho_scale=self.config.ortho_scale
+            )
+        except ModuleNotFoundError as err:
+            if err.name in ("custom_rasterizer", "custom_rasterizer_kernel"):
+                raise RuntimeError(
+                    "Hy3D texture generation requires the `custom_rasterizer` extension. "
+                    "Install it with: `uv pip install --python .venv/bin/python --no-build-isolation -e "
+                    "./custom_nodes/ComfyUI-Hunyuan3d-2-1/hy3dpaint/custom_rasterizer`"
+                ) from err
+            raise
+        if not torch.cuda.is_available():
+            print("Hunyuan3DPaintPipeline: CUDA unavailable, using CPU rasterizer/renderer fallback (slower).")
         self.view_processor = ViewProcessor(self.config, self.render)
         #self.load_models()
 
     def load_models(self):
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         #self.models["super_model"] = imageSuperNet(self.config)
         self.models["multiview_model"] = multiviewDiffusionNet(self.config)
         print("Models Loaded.")
@@ -176,7 +191,8 @@ class Hunyuan3DPaintPipeline:
         # image_style = [image.convert("RGB") for image in image_style]
 
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         ###########  Multiview  ##########
         print('Generating MultiViews PBR ...')
@@ -188,7 +204,8 @@ class Hunyuan3DPaintPipeline:
             resize_input=True,
             num_steps=num_steps,
             guidance_scale=guidance_scale,
-            seed=seed
+            seed=seed,
+            camera_azims=selected_camera_azims,
         )
         
         return multiviews_pbr["albedo"], multiviews_pbr["mr"], normal_maps, position_maps
@@ -283,7 +300,8 @@ class Hunyuan3DPaintPipeline:
         del self.model
         
         mm.soft_empty_cache()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         gc.collect()    
         
     def load_mesh(self, mesh):
