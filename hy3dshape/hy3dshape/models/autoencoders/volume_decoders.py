@@ -390,15 +390,21 @@ class FlashVDMVolumeDecoding:
             for i in range(2 - expand_num):
                 next_index = dilate(next_index.unsqueeze(0)).squeeze(0)
             nidx = torch.where(next_index > 0)
+            if nidx[0].numel() == 0:
+                # No candidate points to refine at this depth; keep current grid logits.
+                break
 
             next_points = torch.stack(nidx, dim=1)
             next_points = (next_points * torch.tensor(resolution, dtype=torch.float32, device=device) +
                            torch.tensor(bbox_min, dtype=torch.float32, device=device))
+            if next_points.shape[0] == 0:
+                break
 
             query_grid_num = 6
             min_val = next_points.min(axis=0).values
             max_val = next_points.max(axis=0).values
-            vol_queries_index = (next_points - min_val) / (max_val - min_val) * (query_grid_num - 0.001)
+            denom = (max_val - min_val).clamp_min(1e-6)
+            vol_queries_index = (next_points - min_val) / denom * (query_grid_num - 0.001)
             index = torch.floor(vol_queries_index).long()
             index = index[..., 0] * (query_grid_num ** 2) + index[..., 1] * query_grid_num + index[..., 2]
             index = index.sort()

@@ -116,9 +116,39 @@ class MCSurfaceExtractor(SurfaceExtractor):
                   box coordinates.
                 - faces (np.ndarray): Extracted mesh faces (triangles).
         """
-        vertices, faces, normals, _ = measure.marching_cubes(grid_logit.cpu().numpy(),
-                                                             mc_level,
-                                                             method="lewiner")
+        volume = grid_logit.detach().cpu().numpy()
+        volume = np.nan_to_num(volume, nan=-1e4, posinf=1e4, neginf=-1e4)
+        vmin = float(volume.min())
+        vmax = float(volume.max())
+
+        if vmin == vmax:
+            raise RuntimeError(f"No surface found: volume is constant ({vmin}).")
+
+        level_candidates = []
+        for lvl in [mc_level, 0.0, -1.0 / 512.0, 0.01, -0.01, (vmin + vmax) * 0.5]:
+            if lvl not in level_candidates:
+                level_candidates.append(lvl)
+
+        last_err = None
+        for level in level_candidates:
+            if not (vmin < level < vmax):
+                continue
+            try:
+                vertices, faces, normals, _ = measure.marching_cubes(
+                    volume,
+                    level,
+                    method="lewiner",
+                )
+                break
+            except RuntimeError as err:
+                last_err = err
+        else:
+            if last_err is not None:
+                raise RuntimeError(
+                    f"No surface found for tried levels {level_candidates} in range [{vmin}, {vmax}]."
+                ) from last_err
+            raise RuntimeError(f"No valid marching-cubes level inside volume range [{vmin}, {vmax}].")
+
         grid_size, bbox_min, bbox_size = self._compute_box_stat(bounds, octree_resolution)
         vertices = vertices / grid_size * bbox_size + bbox_min
         return vertices, faces
@@ -147,8 +177,14 @@ class DMCSurfaceExtractor(SurfaceExtractor):
             try:
                 from diso import DiffDMC
                 self.dmc = DiffDMC(dtype=torch.float32).to(device)
-            except:
-                raise ImportError("Please install diso via `pip install diso`, or set mc_algo to 'mc'")
+            except Exception:
+                # Fallback for environments where `diso` is unavailable (e.g. macOS).
+                return MCSurfaceExtractor().run(
+                    grid_logit,
+                    mc_level=kwargs.get("mc_level", 0.0),
+                    bounds=kwargs.get("bounds", 1.01),
+                    octree_resolution=octree_resolution,
+                )
         sdf = -grid_logit / octree_resolution
         sdf = sdf.to(torch.float32).contiguous()
         verts, faces = self.dmc(sdf, deform=None, return_quads=False, normalize=True)

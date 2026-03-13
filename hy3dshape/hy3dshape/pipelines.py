@@ -154,6 +154,19 @@ class Hunyuan3DDiTPipeline:
         with open(config_path, 'r') as f:
             config = yaml.safe_load(f)
 
+        # Gracefully fallback on systems without CUDA (e.g. macOS/MPS or CPU-only installs).
+        if isinstance(device, torch.device):
+            requested_device = device.type
+        else:
+            requested_device = str(device)
+        if requested_device.startswith("cuda") and not torch.cuda.is_available():
+            if torch.backends.mps.is_available():
+                device = "mps"
+            else:
+                device = "cpu"
+            if dtype == torch.float16 and device == "cpu":
+                dtype = torch.float32
+
         # # load ckpt
         # if use_safetensors:
         #     ckpt_path = ckpt_path.replace('.ckpt', '.safetensors')
@@ -177,14 +190,100 @@ class Hunyuan3DDiTPipeline:
 
         config['model']['params']['attention_mode'] = attention_mode
         ckpt = load_torch_file(ckpt_path)
+        comfy_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../"))
+
+        def _looks_like_dit(sd):
+            return isinstance(sd, dict) and (
+                any(k.startswith("x_embedder.") for k in sd.keys())
+                or any(k.startswith("blocks.0.") for k in sd.keys())
+            )
+
+        def _looks_like_vae(sd):
+            return isinstance(sd, dict) and any(k.startswith("encoder.input_proj.") for k in sd.keys())
+
+        # Support both nested checkpoints ({model, vae, conditioner}) and flat state_dict files.
+        if isinstance(ckpt, dict) and "model" in ckpt and isinstance(ckpt["model"], dict):
+            model_state_dict = ckpt["model"]
+        elif isinstance(ckpt, dict) and "state_dict" in ckpt and isinstance(ckpt["state_dict"], dict):
+            model_state_dict = ckpt["state_dict"]
+        else:
+            model_state_dict = ckpt
+
+        vae_state_dict = None
+        conditioner_state_dict = None
+        if isinstance(ckpt, dict) and "vae" in ckpt and isinstance(ckpt["vae"], dict):
+            vae_state_dict = ckpt["vae"]
+        if isinstance(ckpt, dict) and "conditioner" in ckpt and isinstance(ckpt["conditioner"], dict):
+            conditioner_state_dict = ckpt["conditioner"]
+        if vae_state_dict is None and _looks_like_vae(model_state_dict):
+            # Some releases ship VAE-only flat checkpoints.
+            vae_state_dict = model_state_dict
+
+        # If selected file doesn't contain DiT weights, try known companion checkpoints.
+        if not _looks_like_dit(model_state_dict):
+            model_candidates = [
+                os.path.join(comfy_root, "models", "diffusion_models", "hunyuan3d-dit-v2-1-fp16.ckpt"),
+                os.path.join(comfy_root, "models", "diffusion_models", "hunyuan3d-dit-v2-1.ckpt"),
+                os.path.join(comfy_root, "models", "vae", "Hunyuan3D-vae-v2-1-fp16.ckpt"),
+                os.path.join(comfy_root, "models", "vae", "hunyuan3d-vae-v2-1-fp16.ckpt"),
+                os.path.join(comfy_root, "models", "vae", "Hunyuan3D-vae-v2-1.ckpt"),
+                os.path.join(comfy_root, "models", "vae", "hunyuan3d-vae-v2-1.ckpt"),
+            ]
+            for candidate_path in model_candidates:
+                if not os.path.exists(candidate_path) or os.path.abspath(candidate_path) == os.path.abspath(ckpt_path):
+                    continue
+                candidate_ckpt = load_torch_file(candidate_path)
+                if isinstance(candidate_ckpt, dict) and "model" in candidate_ckpt and _looks_like_dit(candidate_ckpt["model"]):
+                    model_state_dict = candidate_ckpt["model"]
+                    if vae_state_dict is None and isinstance(candidate_ckpt.get("vae"), dict):
+                        vae_state_dict = candidate_ckpt["vae"]
+                    if conditioner_state_dict is None and isinstance(candidate_ckpt.get("conditioner"), dict):
+                        conditioner_state_dict = candidate_ckpt["conditioner"]
+                    break
+                if _looks_like_dit(candidate_ckpt):
+                    model_state_dict = candidate_ckpt
+                    break
+
+        if not _looks_like_dit(model_state_dict):
+            raise RuntimeError(
+                f"Selected checkpoint does not contain Hunyuan3D DiT weights: {os.path.basename(ckpt_path)}. "
+                "Expected keys like 'x_embedder.*'. Put the correct DiT/combined checkpoint in models/diffusion_models."
+            )
+
+        # Some releases store DiT and VAE in separate files; look up a VAE checkpoint automatically.
+        if vae_state_dict is None:
+            vae_dir = os.path.join(comfy_root, "models", "vae")
+            vae_candidates = [
+                "hunyuan3d-vae-v2-1-fp16.ckpt",
+                "Hunyuan3D-vae-v2-1-fp16.ckpt",
+                "hunyuan3d-vae-v2-1.ckpt",
+                "Hunyuan3D-vae-v2-1.ckpt",
+            ]
+            for vae_name in vae_candidates:
+                vae_path = os.path.join(vae_dir, vae_name)
+                if not os.path.exists(vae_path):
+                    continue
+                vae_ckpt = load_torch_file(vae_path)
+                if isinstance(vae_ckpt, dict) and "vae" in vae_ckpt and isinstance(vae_ckpt["vae"], dict):
+                    vae_state_dict = vae_ckpt["vae"]
+                else:
+                    vae_state_dict = vae_ckpt
+                break
+
+        if vae_state_dict is None:
+            raise RuntimeError(
+                "Could not locate VAE weights. Put a Hunyuan3D v2.1 VAE checkpoint in ComfyUI/models/vae "
+                "(for example: hunyuan3d-vae-v2-1-fp16.ckpt)."
+            )
+
         # load model
         model = instantiate_from_config(config['model'])
-        model.load_state_dict(ckpt['model'])
+        model.load_state_dict(model_state_dict)
         vae = instantiate_from_config(config['vae'])
-        vae.load_state_dict(ckpt['vae'], strict=False)
+        vae.load_state_dict(vae_state_dict, strict=False)
         conditioner = instantiate_from_config(config['conditioner'])
-        if 'conditioner' in ckpt:
-            conditioner.load_state_dict(ckpt['conditioner'])
+        if conditioner_state_dict is not None:
+            conditioner.load_state_dict(conditioner_state_dict)
         image_processor = instantiate_from_config(config['image_processor'])
         scheduler = instantiate_from_config(config['scheduler'])
         
