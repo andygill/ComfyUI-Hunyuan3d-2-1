@@ -32,10 +32,16 @@ try:
 except:
     print("Bpy IO CAN NOT BE Imported!!!")
 
+meshVerticeInpaint = None
 try:
-    from mesh_inpaint_processor import meshVerticeInpaint  # , meshVerticeColor
-except:
-    print("InPaint Function CAN NOT BE Imported!!!")
+    # Prefer package-local extension import.
+    from .mesh_inpaint_processor import meshVerticeInpaint  # type: ignore[attr-defined]
+except Exception:
+    try:
+        # Fallback for environments where extension is installed as a top-level module.
+        from mesh_inpaint_processor import meshVerticeInpaint  # type: ignore[attr-defined]
+    except Exception:
+        print("InPaint Function CAN NOT BE Imported!!! Falling back to OpenCV-only UV inpaint.")
 
 
 class RenderMode(Enum):
@@ -354,7 +360,16 @@ class MeshRender:
             device: Computing device ("cuda" or "cpu")
         """
 
-        self.device = device
+        requested_device = str(device)
+        if requested_device.startswith("cuda") and torch.cuda.is_available():
+            self.device = requested_device
+        elif requested_device.startswith("cuda") and not torch.cuda.is_available():
+            self.device = "cpu"
+        elif requested_device == "cpu":
+            self.device = "cpu"
+        else:
+            # custom rasterizer fallback can bridge non-CPU/non-CUDA, but renderer internals are most stable on CPU.
+            self.device = "cpu"
 
         self.set_default_render_resolution(default_resolution)
         self.set_default_texture_resolution(texture_size)
@@ -370,7 +385,14 @@ class MeshRender:
 
         self.raster_mode = raster_mode
         if self.raster_mode == "cr":
-            import custom_rasterizer as cr
+            try:
+                import custom_rasterizer as cr
+            except ModuleNotFoundError as err:
+                raise RuntimeError(
+                    "custom_rasterizer is not installed. Install it with: "
+                    "`uv pip install --python .venv/bin/python --no-build-isolation -e "
+                    "./custom_nodes/ComfyUI-Hunyuan3d-2-1/hy3dpaint/custom_rasterizer`"
+                ) from err
 
             self.raster = cr
         else:
@@ -1403,9 +1425,11 @@ class MeshRender:
         if isinstance(mask, torch.Tensor):
             mask = (mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
 
-        if vertex_inpaint:
+        if vertex_inpaint and meshVerticeInpaint is not None:
             vtx_pos, pos_idx, vtx_uv, uv_idx = self.get_mesh()
             texture_np, mask = meshVerticeInpaint(texture_np, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+        elif vertex_inpaint and meshVerticeInpaint is None:
+            print("meshVerticeInpaint unavailable; skipping vertex-aware inpaint and using OpenCV inpaint only.")
 
         if method == "NS":
             texture_np = cv2.inpaint((texture_np * 255).astype(np.uint8), 255 - mask, 3, cv2.INPAINT_NS)

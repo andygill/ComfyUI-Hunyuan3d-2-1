@@ -125,11 +125,17 @@ std::vector<torch::Tensor> rasterize_image_cpu(torch::Tensor V, torch::Tensor F,
 std::vector<torch::Tensor> rasterize_image(torch::Tensor V, torch::Tensor F, torch::Tensor D,
     int width, int height, float occlusion_truncation, int use_depth_prior)
 {
-    int device_id = V.get_device();
-    if (device_id == -1)
+    if (!V.is_cuda()) {
         return rasterize_image_cpu(V, F, D, width, height, occlusion_truncation, use_depth_prior);
-    else
+    }
+
+#ifdef WITH_CUDA
+    else {
         return rasterize_image_gpu(V, F, D, width, height, occlusion_truncation, use_depth_prior);
+    }
+#else
+    return rasterize_image_cpu(V.cpu(), F.cpu(), D.cpu(), width, height, occlusion_truncation, use_depth_prior);
+#endif
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

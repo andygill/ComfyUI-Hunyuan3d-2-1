@@ -12,15 +12,41 @@
 # fine-tuning enabling code and other elements of the foregoing made publicly available
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 
-import custom_rasterizer_kernel
+try:
+    import custom_rasterizer_kernel
+except ModuleNotFoundError as err:
+    raise ModuleNotFoundError(
+        "custom_rasterizer_kernel is not installed. Install it from "
+        "custom_nodes/ComfyUI-Hunyuan3d-2-1/hy3dpaint/custom_rasterizer "
+        "with: `uv pip install --python .venv/bin/python --no-build-isolation -e "
+        "./custom_nodes/ComfyUI-Hunyuan3d-2-1/hy3dpaint/custom_rasterizer`"
+    ) from err
 import torch
 
 
 def rasterize(pos, tri, resolution, clamp_depth=torch.zeros(0), use_depth_prior=0):
     assert pos.device == tri.device
+    out_device = pos.device
+
+    if pos.dtype != torch.float32:
+        pos = pos.to(torch.float32)
+    if tri.dtype != torch.int32:
+        tri = tri.to(torch.int32)
+    if clamp_depth.numel() > 0 and clamp_depth.dtype != torch.float32:
+        clamp_depth = clamp_depth.to(torch.float32)
+
+    if out_device.type not in ("cpu", "cuda"):
+        pos = pos.to("cpu")
+        tri = tri.to("cpu")
+        if clamp_depth.numel() > 0:
+            clamp_depth = clamp_depth.to("cpu")
+
     findices, barycentric = custom_rasterizer_kernel.rasterize_image(
         pos[0], tri, clamp_depth, resolution[1], resolution[0], 1e-6, use_depth_prior
     )
+    if out_device.type not in ("cpu", "cuda"):
+        findices = findices.to(out_device)
+        barycentric = barycentric.to(out_device)
     return findices, barycentric
 
 
