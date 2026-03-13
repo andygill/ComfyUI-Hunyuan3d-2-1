@@ -69,6 +69,13 @@ For ComfyUI Portable:
 python_embeded\python.exe -m pip install ComfyUI\custom_nodes\ComfyUI-Hunyuan3d-2-1\hy3dpaint\custom_rasterizer\dist\custom_rasterizer-0.1-cp312-cp312-win_amd64.whl
 ```
 
+For **macOS / CPU fallback** (build local C++ extension):
+
+```bash
+cd ComfyUI/custom_nodes/ComfyUI-Hunyuan3d-2-1/hy3dpaint/custom_rasterizer
+uv pip install --python /path/to/ComfyUI/.venv/bin/python --no-build-isolation -e .
+```
+
 #### Differentiable Renderer
 
 You will find precompiled wheels in `hy3dpaint\DifferentiableRenderer\dist` folder
